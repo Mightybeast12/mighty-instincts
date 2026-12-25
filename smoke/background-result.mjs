@@ -15,15 +15,19 @@ import { REVIEW_DEFAULTS, createReviewController, endsWithSubagentReport, pendin
 
 const launchText = (id) =>
   `The subagent is working in the background (sessionID: ${id}). You will receive a <background-result kind="subagent"> message when it goes idle, and again after each later round of work.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.`;
-const launch = (id) => ({
+// The tool state's metadata as the host wrote it (the probe: sessionID,
+// status "running", truncated false).
+const launch = (...ids) => ({
   type: "assistant",
   agent: "build",
-  content: [{ type: "tool", id: `tooluse_${id}`, name: "subagent", executed: false, state: { status: "completed", input: { agent: "general" }, content: [{ type: "text", text: launchText(id) }], metadata: {} } }],
+  content: ids.map((id) => ({ type: "tool", id: `tooluse_${id}`, name: "subagent", executed: false, state: { status: "completed", input: { agent: "general" }, content: [{ type: "text", text: launchText(id) }], metadata: { sessionID: id, status: "running", truncated: false } } })),
 });
-const result = (id, state = "completed", description = "Review slice 1") => ({
+// The metadata's state is "completed" on every result the host sent, the
+// interim one included; only the tag tells them apart.
+const result = (id, state = "completed", description = "Review slice 1", body = `slice done by ${id}`) => ({
   type: "synthetic",
-  metadata: { source: "subagent", childID: id, agent: "general", state },
-  text: `<background-result kind="subagent" sessionID="${id}" state="${state}" description="${description}">\nslice done by ${id}\n</background-result>`,
+  metadata: { source: "subagent", childID: id, agent: "general", state: "completed" },
+  text: `<background-result kind="subagent" sessionID="${id}" state="${state}" description="${description}">\n${body}\n</background-result>`,
   description,
 });
 const idleMarker = { type: "idle", outcome: "succeeded" };
@@ -62,10 +66,36 @@ export async function run({ assert, waitFor, TEMP_ROOT }) {
   assert.deepEqual(pendingBackgroundSubagents([one, shellResult(' sessionID="ses_c1"')]), ["ses_c1"], "a background shell job's result is not a subagent's, whatever attributes it carries");
   assert.deepEqual(pendingBackgroundSubagents([one, result("ses_c1", "completed", "slice > 2")]), [], "a > in the description does not hide the state");
   assert.deepEqual(
-    pendingBackgroundSubagents([one, { type: "synthetic", text: '<background-result description="slice" state="completed" sessionID="ses_c1" kind="subagent">\nx\n</background-result>' }]),
+    pendingBackgroundSubagents([one, { type: "synthetic", text: '<background-result state="completed" sessionID="ses_c1" kind="subagent" description="slice">\nx\n</background-result>' }]),
     [],
-    "and the attributes are read in any order",
+    "and the attributes before the description are read in any order",
   );
+
+  // The critic's round 1 on B37 and the probe of the same day on a scratch
+  // 2.6.7 server (the tooling reviewer's evidence, probe267). The host
+  // writes the description raw: a double quote in it is not escaped.
+  const quoted = 'Review the "open" observations';
+  assert.deepEqual(pendingBackgroundSubagents([one, result("ses_c1", "completed", quoted)]), [], "a double quote in a subagent's description does not hide its result");
+  assert.equal(endsWithSubagentReport([one, result("ses_c1", "completed", quoted)]), true, "and that result is seen as one the session has not answered");
+  assert.deepEqual(pendingBackgroundSubagents([one, result("ses_c1", "running", quoted)]), ["ses_c1"], "an interim result with such a description is still interim");
+  // A child that goes idle with a background job of its own still out: the
+  // host's tag says running while the message's metadata says completed.
+  const interim = result("ses_c1", "running", "Review slice 1", "STARTED\n\nBackground work still running:\n- shell (sh_1): sleep 20; echo SLEPT_CHILD");
+  assert.equal(interim.metadata.state, "completed");
+  assert.deepEqual(pendingBackgroundSubagents([one, interim]), ["ses_c1"], "an interim result is read from the tag's state, whatever the metadata says");
+  // A result tag quoted in another message's body is no result: only the
+  // tag a 2.6 message starts with is read.
+  const two = launch("ses_c1", "ses_c2");
+  const quoting26 = result("ses_c1", "completed", "Review slice 1", 'The other slice\'s result will read:\n<background-result kind="subagent" sessionID="ses_c2" state="completed" description="x">\ndone\n</background-result>');
+  assert.deepEqual(pendingBackgroundSubagents([two, quoting26]), ["ses_c2"], "a 2.6 result tag quoted in a subagent's report is not the quoted subagent's result");
+  const quoting23 = result("ses_c1", "completed", "Review slice 1", 'On 2.3 it read:\n<subagent sessionID="ses_c2" state="completed">\ndone\n</subagent>');
+  assert.deepEqual(pendingBackgroundSubagents([two, quoting23]), ["ses_c2"], "nor is a 2.3 tag quoted in a 2.6 result");
+  const shellQuoting = { type: "synthetic", text: '<background-result kind="shell" id="sh_1" state="completed" command="cat notes.txt">\n<background-result kind="subagent" sessionID="ses_c2" state="completed" description="x">\n</background-result>' };
+  assert.deepEqual(pendingBackgroundSubagents([two, shellQuoting]), ["ses_c1", "ses_c2"], "nor a tag in a background shell job's output");
+  assert.equal(endsWithSubagentReport([two, shellQuoting]), false, "which is no subagent's report waiting for an answer either");
+  // A follow-up sent to a subagent after its result: the host's tool result
+  // is the launch line again, so the subagent is out again.
+  assert.deepEqual(pendingBackgroundSubagents([one, result("ses_c1"), launch("ses_c1"), result("ses_c1", "completed", "second round")]), [], "a follow-up round is read from its own launch line and its own result");
   assert.deepEqual(pendingBackgroundSubagents([one, result("ses_c1"), one]), ["ses_c1"], "a subagent relaunched after a 2.6 result is out again");
   assert.deepEqual(pendingBackgroundSubagents([one, result("ses_c1"), one, result("ses_c1")]), [], "until it reports again");
   assert.deepEqual(pendingBackgroundSubagents([one, { type: "synthetic", text: '<subagent sessionID="ses_c1" state="completed">\nx\n</subagent>' }]), [], "2.3's result message is still read");
