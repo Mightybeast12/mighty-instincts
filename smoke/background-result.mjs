@@ -96,6 +96,29 @@ export async function run({ assert, waitFor, TEMP_ROOT }) {
   // A follow-up sent to a subagent after its result: the host's tool result
   // is the launch line again, so the subagent is out again.
   assert.deepEqual(pendingBackgroundSubagents([one, result("ses_c1"), launch("ses_c1"), result("ses_c1", "completed", "second round")]), [], "a follow-up round is read from its own launch line and its own result");
+  // The edges of the head: it is read only where the text starts, a blank
+  // line before it aside, and only up to the description.
+  assert.deepEqual(
+    pendingBackgroundSubagents([one, { type: "user", text: 'The host wrote: <background-result kind="subagent" sessionID="ses_c1" state="completed" description="x">' }]),
+    ["ses_c1"],
+    "a text that names the tag after other words is no result",
+  );
+  assert.deepEqual(
+    pendingBackgroundSubagents([one, { type: "synthetic", text: '<background-result kind="subagent" sessionID="ses_c1" description="x" state="completed">\nx\n</background-result>' }]),
+    ["ses_c1"],
+    "a state written after the description is not read: the description is raw, and what follows it may be its own text",
+  );
+  assert.deepEqual(
+    pendingBackgroundSubagents([one, { type: "synthetic", text: '\n<background-result kind="subagent" sessionID="ses_c1" state="completed" description="x">\nx\n</background-result>' }]),
+    [],
+    "a result whose text starts with a blank line is still read",
+  );
+  // The same result in a message shaped as parts (its text joined after an empty first line).
+  assert.equal(
+    endsWithSubagentReport([one, { info: { role: "user" }, parts: [{ type: "text", text: '<background-result kind="subagent" sessionID="ses_c1" state="completed" description="x">\nx\n</background-result>' }] }]),
+    true,
+    "a result in a parts-shaped message is seen as one not answered yet",
+  );
   assert.deepEqual(pendingBackgroundSubagents([one, result("ses_c1"), one]), ["ses_c1"], "a subagent relaunched after a 2.6 result is out again");
   assert.deepEqual(pendingBackgroundSubagents([one, result("ses_c1"), one, result("ses_c1")]), [], "until it reports again");
   assert.deepEqual(pendingBackgroundSubagents([one, { type: "synthetic", text: '<subagent sessionID="ses_c1" state="completed">\nx\n</subagent>' }]), [], "2.3's result message is still read");
